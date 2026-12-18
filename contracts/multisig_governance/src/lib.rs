@@ -6,7 +6,7 @@ mod emergency_pause;
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
-    IntoVal, Map, Symbol, Vec,
+    IntoVal, Map, String, Symbol, Vec,
 };
 use emergency_pause::{PauseStatus, PendingPause};
 
@@ -66,12 +66,17 @@ pub enum GovernanceError {
     DuplicateSigner = 4020,
 }
 
-/// Status of a pending admin transfer proposal.
+/// Status exposed for an admin transfer proposal.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProposalStatus {
+    /// Kept as the stored value for active proposals for compatibility.
     Active = 0,
     Cancelled = 1,
+    Executed = 2,
+    Expired = 3,
+    Executable = 4,
+    Queued = 5,
 }
 
 /// A pending admin transfer proposal.
@@ -94,6 +99,32 @@ pub struct PendingTransfer {
     pub proposed_at: u64,
     /// Lifecycle status of the proposal.
     pub status: ProposalStatus,
+}
+
+#[contracttype]
+#[derive(Clone)]
+enum HistoryKey {
+    AdminTransfer(u32),
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct ProposalHistoryRecord {
+    pub proposal: PendingTransfer,
+    pub status: ProposalStatus,
+    pub reason: Option<String>,
+    pub terminal_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct ProposalTerminalEventV1 {
+    pub schema_version: u32,
+    pub proposal_id: u32,
+    pub status: ProposalStatus,
+    pub actor: Address,
+    pub reason: Option<String>,
+    pub timestamp: u64,
 }
 
 /// Emitted when a transfer is proposed.
@@ -404,7 +435,32 @@ impl GovernanceContract {
             .get::<Symbol, PendingTransfer>(&KEY_PENDING)
         {
             if pending.status == ProposalStatus::Active {
-                return Err(GovernanceError::TransferAlreadyPending);
+                let now = env.ledger().timestamp();
+                let expiry_time = pending.proposed_at.saturating_add(PROPOSAL_TTL_SECONDS);
+                if now < expiry_time {
+                    return Err(GovernanceError::TransferAlreadyPending);
+                }
+
+                Self::archive_transfer(
+                    &env,
+                    &pending,
+                    ProposalStatus::Expired,
+                    None,
+                    expiry_time,
+                    admin.clone(),
+                );
+                env.storage().instance().remove(&KEY_PENDING);
+                env.storage()
+                    .instance()
+                    .set(&KEY_LAST_CANCELLED_AT, &expiry_time);
+                env.events().publish(
+                    (symbol_short!("GovExp"), admin.clone()),
+                    ProposalExpiredEvent {
+                        expired_by: admin.clone(),
+                        proposal_timestamp: pending.proposed_at,
+                        expiry_timestamp: expiry_time,
+                    },
+                );
             }
         }
 
@@ -500,6 +556,12 @@ impl GovernanceContract {
             return Err(GovernanceError::ProposalNotActive);
         }
 
+        if env.ledger().timestamp()
+            >= pending.proposed_at.saturating_add(PROPOSAL_TTL_SECONDS)
+        {
+            return Err(GovernanceError::ProposalExpired);
+        }
+
         let is_valid = pending.signers.iter().any(|s| s == signer);
         if !is_valid {
             return Err(GovernanceError::SignerNotAllowed);
@@ -590,6 +652,14 @@ impl GovernanceContract {
         );
 
         // 2. Effects: Clear pending transfer and update local admin state only after successful interaction.
+        Self::archive_transfer(
+            &env,
+            &pending,
+            ProposalStatus::Executed,
+            None,
+            now,
+            caller.clone(),
+        );
         env.storage().instance().remove(&KEY_PENDING);
         env.storage().instance().set(&KEY_ADMIN, &new_admin);
 
@@ -613,7 +683,23 @@ impl GovernanceContract {
     /// Cancel a pending transfer. Only the current admin may do this.
     /// After cancellation the process must restart from propose_admin_transfer.
     pub fn cancel_admin_transfer(env: Env) -> Result<(), GovernanceError> {
-        let admin = Self::read_admin(&env)?;
+        Self::cancel_admin_transfer_impl(
+            &env,
+            String::from_str(&env, "Cancelled by current admin"),
+        )
+    }
+
+    /// Cancel with an explicit audit reason. Kept separate from the original
+    /// entry point so existing callers remain compatible.
+    pub fn cancel_admin_transfer_with_reason(
+        env: Env,
+        reason: String,
+    ) -> Result<(), GovernanceError> {
+        Self::cancel_admin_transfer_impl(&env, reason)
+    }
+
+    fn cancel_admin_transfer_impl(env: &Env, reason: String) -> Result<(), GovernanceError> {
+        let admin = Self::read_admin(env)?;
         admin.require_auth();
 
         let mut pending: PendingTransfer = env
@@ -626,18 +712,40 @@ impl GovernanceContract {
             return Ok(());
         }
 
+        let now = env.ledger().timestamp();
+        if now >= pending.proposed_at.saturating_add(PROPOSAL_TTL_SECONDS) {
+            return Err(GovernanceError::ProposalExpired);
+        }
+
         pending.status = ProposalStatus::Cancelled;
         env.storage().instance().set(&KEY_PENDING, &pending);
+        Self::archive_transfer(
+            env,
+            &pending,
+            ProposalStatus::Cancelled,
+            Some(reason.clone()),
+            now,
+            admin.clone(),
+        );
 
         env.storage()
             .instance()
-            .set(&KEY_LAST_CANCELLED_AT, &env.ledger().timestamp());
+            .set(&KEY_LAST_CANCELLED_AT, &now);
 
         env.events().publish(
             (symbol_short!("GovCncl"), admin.clone()),
             AdminTransferCancelledEvent {
+                cancelled_by: admin.clone(),
+                timestamp: now,
+            },
+        );
+        env.events().publish(
+            (symbol_short!("GovCnclV2"),),
+            ProposalCancelledEvent {
                 cancelled_by: admin,
-                timestamp: env.ledger().timestamp(),
+                proposal_id: pending.id,
+                reason: Some(reason),
+                timestamp: now,
             },
         );
         Ok(())
@@ -667,21 +775,34 @@ impl GovernanceContract {
             return Ok(());
         }
 
+        let now = env.ledger().timestamp();
+        if now >= pending.proposed_at.saturating_add(PROPOSAL_TTL_SECONDS) {
+            return Err(GovernanceError::ProposalExpired);
+        }
+
         pending.status = ProposalStatus::Cancelled;
         env.storage().instance().set(&KEY_PENDING, &pending);
+        let audit_reason =
+            reason.unwrap_or_else(|| String::from_str(&env, "Emergency cancellation"));
+        Self::archive_transfer(
+            &env,
+            &pending,
+            ProposalStatus::Cancelled,
+            Some(audit_reason.clone()),
+            now,
+            admin.clone(),
+        );
 
         // We also set the cooldown for security, same as regular cancel.
-        env.storage()
-            .instance()
-            .set(&KEY_LAST_CANCELLED_AT, &env.ledger().timestamp());
+        env.storage().instance().set(&KEY_LAST_CANCELLED_AT, &now);
 
         env.events().publish(
             (symbol_short!("GovEmerg"), admin.clone()),
             ProposalCancelledEvent {
                 cancelled_by: admin,
                 proposal_id,
-                reason,
-                timestamp: env.ledger().timestamp(),
+                reason: Some(audit_reason),
+                timestamp: now,
             },
         );
         Ok(())
@@ -713,6 +834,17 @@ impl GovernanceContract {
             return Err(GovernanceError::ProposalNotExpired);
         }
 
+        Self::archive_transfer(
+            &env,
+            &pending,
+            ProposalStatus::Expired,
+            None,
+            expiry_time,
+            caller.clone(),
+        );
+        env.storage()
+            .instance()
+            .set(&KEY_LAST_CANCELLED_AT, &expiry_time);
         env.storage().instance().remove(&KEY_PENDING);
 
         env.events().publish(
@@ -720,7 +852,7 @@ impl GovernanceContract {
             ProposalExpiredEvent {
                 expired_by: caller,
                 proposal_timestamp: pending.proposed_at,
-                expiry_timestamp: now,
+                expiry_timestamp: expiry_time,
             },
         );
         Ok(())
@@ -761,7 +893,18 @@ impl GovernanceContract {
         {
             examined += 1;
             let expired_at = pending.proposed_at.saturating_add(PROPOSAL_TTL_SECONDS);
-            if now >= expired_at {
+            if pending.status == ProposalStatus::Active && now >= expired_at {
+                Self::archive_transfer(
+                    &env,
+                    &pending,
+                    ProposalStatus::Expired,
+                    None,
+                    expired_at,
+                    env.invoker(),
+                );
+                env.storage()
+                    .instance()
+                    .set(&KEY_LAST_CANCELLED_AT, &expired_at);
                 env.storage().instance().remove(&KEY_PENDING);
                 removed += 1;
                 Self::emit_swept(&env, pending.id, symbol_short!("admin"), pending.proposed_at, expired_at, now);
@@ -831,26 +974,87 @@ impl GovernanceContract {
     }
 
     pub fn get_pending_transfer(env: Env) -> Result<PendingTransfer, GovernanceError> {
-        env.storage()
+        let mut pending: PendingTransfer = env.storage()
             .instance()
             .get(&KEY_PENDING)
-            .ok_or(GovernanceError::NoPendingTransfer)
+            .ok_or(GovernanceError::NoPendingTransfer)?;
+        pending.status = Self::effective_transfer_status(&env, &pending);
+        Ok(pending)
     }
 
     pub fn get_pending(env: Env) -> Option<PendingTransfer> {
-        env.storage().instance().get(&KEY_PENDING)
+        env.storage()
+            .instance()
+            .get::<Symbol, PendingTransfer>(&KEY_PENDING)
+            .map(|mut pending| {
+                pending.status = Self::effective_transfer_status(&env, &pending);
+                pending
+            })
     }
 
     pub fn has_pending_transfer(env: Env) -> bool {
-        if let Some(pending) = env
-            .storage()
-            .instance()
-            .get::<Symbol, PendingTransfer>(&KEY_PENDING)
-        {
-            pending.status == ProposalStatus::Active
-        } else {
-            false
+        matches!(
+            Self::get_pending(env).map(|pending| pending.status),
+            Some(ProposalStatus::Queued | ProposalStatus::Executable)
+        )
+    }
+
+    pub fn get_proposal_history(env: Env, proposal_id: u32) -> Option<ProposalHistoryRecord> {
+        env.storage()
+            .persistent()
+            .get(&HistoryKey::AdminTransfer(proposal_id))
+    }
+
+    fn effective_transfer_status(env: &Env, pending: &PendingTransfer) -> ProposalStatus {
+        if pending.status != ProposalStatus::Active {
+            return pending.status.clone();
         }
+
+        if env.ledger().timestamp()
+            >= pending.proposed_at.saturating_add(PROPOSAL_TTL_SECONDS)
+        {
+            return ProposalStatus::Expired;
+        }
+
+        if env.ledger().timestamp() >= pending.executable_after
+            && pending.approvals.len() >= pending.threshold
+        {
+            ProposalStatus::Executable
+        } else {
+            ProposalStatus::Queued
+        }
+    }
+
+    fn archive_transfer(
+        env: &Env,
+        pending: &PendingTransfer,
+        status: ProposalStatus,
+        reason: Option<String>,
+        terminal_at: u64,
+        actor: Address,
+    ) {
+        let mut proposal = pending.clone();
+        proposal.status = status.clone();
+        env.storage().persistent().set(
+            &HistoryKey::AdminTransfer(pending.id),
+            &ProposalHistoryRecord {
+                proposal,
+                status: status.clone(),
+                reason: reason.clone(),
+                terminal_at,
+            },
+        );
+        env.events().publish(
+            (Symbol::new(env, "ProposalTerminalV1"), pending.id),
+            ProposalTerminalEventV1 {
+                schema_version: 1,
+                proposal_id: pending.id,
+                status,
+                actor,
+                reason,
+                timestamp: terminal_at,
+            },
+        );
     }
 
     pub fn get_approval_count(env: Env) -> Result<u32, GovernanceError> {
