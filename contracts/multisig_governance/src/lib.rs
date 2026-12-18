@@ -25,6 +25,7 @@ pub(crate) const PROPOSAL_TTL_SECONDS: u64 = 604_800;
 /// regardless of the caller-supplied `max_count` (keeps the call within
 /// Soroban resource limits).
 const MAX_SWEEP_BATCH: u32 = 100;
+const MAX_CANCELLATION_REASON_BYTES: u32 = 256;
 
 // ─── Storage keys ─────────────────────────────────────────────────────────────
 
@@ -64,6 +65,7 @@ pub enum GovernanceError {
     ProposalIdMismatch = 4018,
     ProposalNotActive = 4019,
     DuplicateSigner = 4020,
+    InvalidReason = 4021,
 }
 
 /// Status exposed for an admin transfer proposal.
@@ -701,6 +703,7 @@ impl GovernanceContract {
     fn cancel_admin_transfer_impl(env: &Env, reason: String) -> Result<(), GovernanceError> {
         let admin = Self::read_admin(env)?;
         admin.require_auth();
+        Self::validate_reason(&reason)?;
 
         let mut pending: PendingTransfer = env
             .storage()
@@ -780,10 +783,11 @@ impl GovernanceContract {
             return Err(GovernanceError::ProposalExpired);
         }
 
-        pending.status = ProposalStatus::Cancelled;
-        env.storage().instance().set(&KEY_PENDING, &pending);
         let audit_reason =
             reason.unwrap_or_else(|| String::from_str(&env, "Emergency cancellation"));
+        Self::validate_reason(&audit_reason)?;
+        pending.status = ProposalStatus::Cancelled;
+        env.storage().instance().set(&KEY_PENDING, &pending);
         Self::archive_transfer(
             &env,
             &pending,
@@ -1055,6 +1059,13 @@ impl GovernanceContract {
                 timestamp: terminal_at,
             },
         );
+    }
+
+    fn validate_reason(reason: &String) -> Result<(), GovernanceError> {
+        if reason.len() == 0 || reason.len() > MAX_CANCELLATION_REASON_BYTES {
+            return Err(GovernanceError::InvalidReason);
+        }
+        Ok(())
     }
 
     pub fn get_approval_count(env: Env) -> Result<u32, GovernanceError> {

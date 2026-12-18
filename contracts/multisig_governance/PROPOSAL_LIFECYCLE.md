@@ -11,9 +11,9 @@ Finalization, cancellation, and expiry write a `ProposalHistoryRecord` keyed by
 proposal id before releasing the active slot. The record retains the proposal
 parameters, terminal status, reason when cancelled, and terminal timestamp.
 `cancel_admin_transfer` remains available with a documented default reason;
-`cancel_admin_transfer_with_reason` accepts an explicit reason. Expiry cleanup
-is permissionless and bounded by `MAX_SWEEP_BATCH`. Repeated sweeps do not
-re-write terminal history.
+`cancel_admin_transfer_with_reason` accepts an explicit reason between 1 and
+256 bytes. Expiry cleanup is permissionless and bounded by `MAX_SWEEP_BATCH`.
+Repeated sweeps do not re-write terminal history.
 
 Each terminal admin-transfer transition also emits `ProposalTerminalV1` with
 the proposal id, schema version, status, actor, reason, and timestamp. This

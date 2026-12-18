@@ -395,6 +395,12 @@ fn cancellation_accepts_a_reason_and_preserves_it_in_history() {
         &MIN_TIMELOCK_SECONDS,
     );
     let proposal_id = client.get_pending_transfer().id;
+    let empty_reason = soroban_sdk::String::from_str(&env, "");
+    assert_eq!(
+        client.try_cancel_admin_transfer_with_reason(&empty_reason),
+        Err(Ok(GovernanceError::InvalidReason))
+    );
+    assert!(client.has_pending_transfer());
     let reason = soroban_sdk::String::from_str(&env, "risk review");
 
     client.cancel_admin_transfer_with_reason(&reason);
