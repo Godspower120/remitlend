@@ -87,15 +87,19 @@ fn finalize_succeeds_and_updates_local_and_remote_state() {
     client.propose_admin_transfer(&proposed, &signers, &1, &MIN_TIMELOCK_SECONDS);
     let proposal_id = client.get_pending_transfer().id;
     assert_eq!(
+        client.get_proposal_status(&proposal_id),
+        Some(ProposalStatus::Queued)
+    );
+    assert_eq!(
         client.get_pending_transfer().status,
-        ProposalStatus::Queued
+        ProposalStatus::Active
     );
     client.approve_transfer(&s);
 
     set_ts(&env, 1000 + MIN_TIMELOCK_SECONDS + 1);
     assert_eq!(
-        client.get_pending_transfer().status,
-        ProposalStatus::Executable
+        client.get_proposal_status(&proposal_id),
+        Some(ProposalStatus::Executable)
     );
 
     // Call finalize

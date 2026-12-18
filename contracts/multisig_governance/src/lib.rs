@@ -978,28 +978,29 @@ impl GovernanceContract {
     }
 
     pub fn get_pending_transfer(env: Env) -> Result<PendingTransfer, GovernanceError> {
-        let mut pending: PendingTransfer = env.storage()
+        env.storage()
             .instance()
             .get(&KEY_PENDING)
-            .ok_or(GovernanceError::NoPendingTransfer)?;
-        pending.status = Self::effective_transfer_status(&env, &pending);
-        Ok(pending)
+            .ok_or(GovernanceError::NoPendingTransfer)
     }
 
     pub fn get_pending(env: Env) -> Option<PendingTransfer> {
         env.storage()
             .instance()
             .get::<Symbol, PendingTransfer>(&KEY_PENDING)
-            .map(|mut pending| {
-                pending.status = Self::effective_transfer_status(&env, &pending);
-                pending
-            })
     }
 
     pub fn has_pending_transfer(env: Env) -> bool {
+        let Some(pending) = env
+            .storage()
+            .instance()
+            .get::<Symbol, PendingTransfer>(&KEY_PENDING)
+        else {
+            return false;
+        };
         matches!(
-            Self::get_pending(env).map(|pending| pending.status),
-            Some(ProposalStatus::Queued | ProposalStatus::Executable)
+            Self::effective_transfer_status(&env, &pending),
+            ProposalStatus::Queued | ProposalStatus::Executable
         )
     }
 
@@ -1007,6 +1008,18 @@ impl GovernanceContract {
         env.storage()
             .persistent()
             .get(&HistoryKey::AdminTransfer(proposal_id))
+    }
+
+    pub fn get_proposal_status(env: Env, proposal_id: u32) -> Option<ProposalStatus> {
+        if let Some(history) = Self::get_proposal_history(env.clone(), proposal_id) {
+            return Some(history.status);
+        }
+
+        env.storage()
+            .instance()
+            .get::<Symbol, PendingTransfer>(&KEY_PENDING)
+            .filter(|pending| pending.id == proposal_id)
+            .map(|pending| Self::effective_transfer_status(&env, &pending))
     }
 
     fn effective_transfer_status(env: &Env, pending: &PendingTransfer) -> ProposalStatus {

@@ -2,10 +2,11 @@
 
 ## Admin transfers
 
-The stored `Active` value is retained for compatibility. Read APIs expose it as
-`Queued` until both the timelock and approval threshold are met, then as
-`Executable`. At the proposal TTL boundary, the visible state is `Expired`;
-approvals, cancellation, and finalization cannot revive or execute the proposal.
+The stored and legacy getter `Active` value is retained for compatibility.
+`get_proposal_status` exposes an active proposal as `Queued` until both the
+timelock and approval threshold are met, then as `Executable`. At the proposal
+TTL boundary, that getter reports `Expired`; approvals, cancellation, and
+finalization cannot revive or execute the proposal.
 
 Finalization, cancellation, and expiry write a `ProposalHistoryRecord` keyed by
 proposal id before releasing the active slot. The record retains the proposal
